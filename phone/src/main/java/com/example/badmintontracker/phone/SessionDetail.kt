@@ -39,7 +39,7 @@ import kotlin.math.roundToInt
 @Composable
 fun SessionDetailScreen(session: SessionSummary, onBack: () -> Unit) {
     var sortBySpeed by remember { mutableStateOf(false) }
-    val totalShots = session.smashCount + session.clearCount + session.dropCount + session.serveCount
+    val totalShots = session.classifiedShotCount
     val dateFormat = remember { SimpleDateFormat("EEEE, d MMM yyyy · h:mm a", Locale.getDefault()) }
     val timeFormat = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
 

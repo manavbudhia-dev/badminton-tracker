@@ -30,6 +30,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -73,7 +76,7 @@ class PhoneMainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        sessions.value = SessionStore.loadAll(this)
+        refreshSessions()
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
@@ -94,10 +97,23 @@ class PhoneMainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Re-read from storage every time the screen comes back to the
-        // foreground, so a session synced in while this activity was merely
-        // backgrounded (not destroyed) shows up without needing a restart.
-        sessions.value = SessionStore.loadAll(this)
+        refreshSessions()
+    }
+
+    /**
+     * Reads the stored history off the main thread. loadAll() parses the whole
+     * JSON blob — up to 100 sessions, each carrying its full per-shot log —
+     * and used to do it synchronously here in onCreate()/onResume(), so every
+     * launch and every return to the foreground paid for it before drawing a
+     * frame: hundreds of milliseconds on real history, and a straightforward
+     * ANR once the logs are full. [sessions] is Compose state, so publishing
+     * the result from the worker coroutine is all the UI needs; it simply
+     * recomposes when the read lands.
+     */
+    private fun refreshSessions() {
+        lifecycleScope.launch(Dispatchers.Default) {
+            sessions.value = SessionStore.loadAll(this@PhoneMainActivity)
+        }
     }
 }
 
@@ -568,7 +584,7 @@ private fun DeltaPercentBadge(percent: Double, modifier: Modifier = Modifier) {
 
 @Composable
 private fun HomeMetricRow(session: SessionSummary) {
-    val totalShots = session.smashCount + session.clearCount + session.dropCount + session.serveCount
+    val totalShots = session.classifiedShotCount
     val avgShots = if (session.rallyCount > 0) totalShots.toDouble() / session.rallyCount else 0.0
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
         CompactMetricTile("Rallies", session.rallyCount.toString(), Modifier.weight(1f))
@@ -598,7 +614,7 @@ private fun CompactMetricTile(label: String, value: String, modifier: Modifier =
 
 @Composable
 private fun ShotBreakdownCard(session: SessionSummary) {
-    val totalShots = session.smashCount + session.clearCount + session.dropCount + session.serveCount
+    val totalShots = session.classifiedShotCount
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -627,11 +643,14 @@ internal fun ShotBreakdownBar(session: SessionSummary, totalShots: Int) {
             .height(8.dp)
             .clip(RoundedCornerShape(4.dp))
     ) {
+        // Only the three mutually exclusive shot types. Serve is a flag on a
+        // shot that already appears here (see classifiedShotCount), so giving
+        // it its own segment made the bar add up to more than the session's
+        // shots and squeezed the real proportions down to match.
         val segments = listOf(
             session.smashCount to Court.Lime,
             session.clearCount to Court.Gold,
-            session.dropCount to Court.SkyBlue,
-            session.serveCount to Court.Coral
+            session.dropCount to Court.SkyBlue
         )
         var counted = 0
         segments.forEach { (count, color) ->
@@ -652,7 +671,13 @@ internal fun ShotBreakdownBar(session: SessionSummary, totalShots: Int) {
     }
 }
 
-/** Reused by ShotBreakdownCard here and by SessionDetailScreen (SessionDetail.kt). */
+/**
+ * Reused by ShotBreakdownCard here and by SessionDetailScreen (SessionDetail.kt).
+ *
+ * Serve is listed alongside the three types on purpose — it is a real, useful
+ * number, it just belongs to shots already counted above rather than to extra
+ * shots, which is why it has no segment in the bar above.
+ */
 @Composable
 internal fun ShotLegend(session: SessionSummary) {
     val items = listOf(
@@ -858,7 +883,7 @@ private fun SessionRow(session: SessionSummary, onClick: () -> Unit) {
             }
         }
         Spacer(Modifier.height(9.dp))
-        val totalShots = session.smashCount + session.clearCount + session.dropCount + session.serveCount
+        val totalShots = session.classifiedShotCount
         if (totalShots > 0) ShotBreakdownBar(session, totalShots)
         Spacer(Modifier.height(12.dp))
         HorizontalDivider(color = Court.Line, thickness = 1.dp)

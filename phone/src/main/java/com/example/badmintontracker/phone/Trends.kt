@@ -56,7 +56,7 @@ enum class TrendMetric(val label: String, val unit: String) {
 
     fun valueOf(session: SessionSummary): Double = when (this) {
         SPEED -> session.bestSpeedKph
-        SHOTS -> (session.smashCount + session.clearCount + session.dropCount + session.serveCount).toDouble()
+        SHOTS -> session.classifiedShotCount.toDouble()
         RALLY -> session.longestRally.toDouble()
         HEART_RATE -> session.avgHeartRate
         RECOVERY -> session.avgRecoveryBpm

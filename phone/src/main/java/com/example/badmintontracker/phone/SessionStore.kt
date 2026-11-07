@@ -27,6 +27,20 @@ data class SessionSummary(
 )
 
 /**
+ * Every shot this session classified, by type.
+ *
+ * `serveCount` is deliberately NOT part of it: a serve is an extra flag on a
+ * shot that is already counted once under smash/clear/drop — the two are
+ * orthogonal by design on the watch side (see ServeDetector.kt), so a serve
+ * that looks like a smash raises smashCount and serveCount together. Summing
+ * all four counted every serve twice, which inflated the shot totals, the
+ * breakdown bar's proportions and the shots-per-rally average on every screen
+ * that uses this.
+ */
+val SessionSummary.classifiedShotCount: Int
+    get() = smashCount + clearCount + dropCount
+
+/**
  * Very simple local history store using SharedPreferences (a JSON array
  * under one key). Fine for a personal project / a few dozen sessions —
  * swap for a Room database if you want proper querying later.

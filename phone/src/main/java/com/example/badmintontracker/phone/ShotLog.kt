@@ -20,7 +20,15 @@ fun List<ShotLogEntry>.toJsonArray(): JSONArray = JSONArray().also { array ->
             JSONObject().apply {
                 put("timestamp", entry.timestampMillis)
                 put("type", entry.type)
-                put("speedKph", entry.speedKph.toDouble())
+                // Rounded to one decimal, exactly as the watch serializes it
+                // (see ShotLog.toJsonObject there). Handing org.json a raw
+                // Float->Double widening exposes the float's binary rounding
+                // error as ~17 digits (187.34f becomes 187.33999633789062),
+                // and this is the encoding that grows the phone's single stored
+                // JSON blob — 100 sessions x 1,000 shots of those extra digits
+                // is what PhoneMainActivity has to parse back on screen
+                // foreground. No accelerometer reading ever had that precision.
+                put("speedKph", Math.round(entry.speedKph * 10f) / 10.0)
             }
         )
     }

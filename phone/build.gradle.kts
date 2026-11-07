@@ -45,6 +45,12 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-compose:1.9.0")
+    // lifecycleScope, used by PhoneMainActivity to read the stored history off
+    // the main thread. Pinned to the same version the watch module already
+    // uses; activity-compose brings in lifecycle-runtime but not its -ktx
+    // coroutines extensions, so name the dependency rather than lean on
+    // whatever happens to arrive transitively.
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.0")
     implementation(platform("androidx.compose:compose-bom:2024.06.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
