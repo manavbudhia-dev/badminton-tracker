@@ -78,6 +78,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var exerciseService: ExerciseSessionService? = null
     private var isBound = false
 
+    // A "Start session" tile tap that arrives before the service has finished
+    // binding (see handleAutoStartIntent) — replayed by onServiceConnected.
+    private var pendingAutoStart = false
+
     private var isTracking by mutableStateOf(false)
     private var smashCount by mutableStateOf(0)
     private var clearCount by mutableStateOf(0)
@@ -155,6 +159,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 exerciseService?.calibrationSwingCaptured?.collect { peakAccelMagnitude ->
                     onCalibrationSwingCaptured(peakAccelMagnitude)
                 }
+            }
+            // A tile tap that landed while the bind was still in flight is
+            // honoured now, with the collectors above already running so the
+            // new session's counts reach the UI as they happen.
+            if (pendingAutoStart) {
+                pendingAutoStart = false
+                if (!isTracking) toggleTracking()
             }
         }
 
@@ -308,14 +319,23 @@ class MainActivity : ComponentActivity(), SensorEventListener {
      * from the stored intent so a later process-death recreation — which
      * Android replays using this same original launch intent — can't
      * silently auto-start a new session on its own.
+     *
+     * This runs from onCreate(), where bindService() has only just been asked
+     * for the connection: exerciseService is still null for a moment. Starting
+     * a session without it used to do nothing at all while still flipping the
+     * UI to "tracking" — the match looked like it was being recorded, counted
+     * nothing, and the eventual Stop saved an empty session. The request is
+     * parked instead and replayed by onServiceConnected().
      */
     private fun handleAutoStartIntent(intent: Intent) {
-        if (intent.getBooleanExtra(EXTRA_AUTO_START, false)) {
-            intent.putExtra(EXTRA_AUTO_START, false)
-            if (!isTracking) {
-                toggleTracking()
-            }
+        if (!intent.getBooleanExtra(EXTRA_AUTO_START, false)) return
+        intent.putExtra(EXTRA_AUTO_START, false)
+        if (isTracking) return
+        if (exerciseService == null) {
+            pendingAutoStart = true
+            return
         }
+        toggleTracking()
     }
 
     private fun requestNeededPermissions() {
@@ -334,14 +354,26 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     private fun toggleTracking() {
+        val service = exerciseService ?: return // not bound yet; see handleAutoStartIntent()
         if (isTracking) {
             // Stopping: snapshot the shot log/recovery points before the
             // service resets them, stop shot detection + the Health
             // Services session, save this session locally so it survives
             // closing the app, and push a summary over to the phone app too.
-            val sessionShotLog = exerciseService?.snapshotShotLog() ?: emptyList()
-            val recoverySummary = summarizeRecovery(exerciseService?.snapshotRecoveryPoints() ?: emptyList())
-            exerciseService?.stopTracking()
+            //
+            // Read from the service's own state, not the mirrored Compose
+            // fields: those are updated by a collector coroutine that only
+            // sees each trackingState emission when it next gets the main
+            // thread, so shots detected in the moment before Stop were
+            // routinely missing here while the shot log taken from the same
+            // instant had them. At worst a first-and-only shot hadn't landed
+            // yet, the totals looked like an empty session, and nothing was
+            // saved or synced at all.
+            val state = service.trackingState.value
+            val health = service.metrics.value
+            val sessionShotLog = service.snapshotShotLog()
+            val recoverySummary = summarizeRecovery(service.snapshotRecoveryPoints())
+            service.stopTracking()
             // Computed once so the locally-saved record and the copy synced
             // to the phone refer to the exact same session. Previously each
             // side stamped its own System.currentTimeMillis() a few lines
@@ -349,47 +381,52 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             // different timestamps — now also load-bearing, since the synced
             // DataItem's path and the phone's dedupe check both key off this.
             val sessionTimestamp = System.currentTimeMillis()
-            if (smashCount + clearCount + dropCount > 0) {
+            // Anything at all worth keeping: classified shots, or rallies/
+            // serves/HR without a classification (an ML model that answers
+            // UNKNOWN for every swing still recorded a real match, and used to
+            // be discarded locally while the phone silently never heard of it).
+            val hasActivity = state.rallyCount > 0 || sessionShotLog.isNotEmpty() ||
+                state.smashCount + state.clearCount + state.dropCount + state.serveCount > 0
+            if (hasActivity) {
                 val record = SessionRecord(
                     timestamp = sessionTimestamp,
-                    smashCount = smashCount,
-                    clearCount = clearCount,
-                    dropCount = dropCount,
-                    serveCount = serveCount,
-                    bestSpeedKph = bestSpeedKph,
-                    rallyCount = rallyCount,
-                    longestRally = longestRally,
-                    avgHeartRate = heartRate,
-                    calories = calories,
+                    smashCount = state.smashCount,
+                    clearCount = state.clearCount,
+                    dropCount = state.dropCount,
+                    serveCount = state.serveCount,
+                    bestSpeedKph = state.bestSpeedKph,
+                    rallyCount = state.rallyCount,
+                    longestRally = state.longestRally,
+                    avgHeartRate = health.heartRateBpm,
+                    calories = health.caloriesKcal,
                     avgRecoveryBpm = recoverySummary?.avgRecoveryBpm ?: 0.0,
                     shots = sessionShotLog
                 )
                 // history (Compose state, drives the UI) updates immediately —
                 // it doesn't need to wait on the disk write below. The write
-                // itself now uses commit() (see SessionHistoryStore.save's doc
-                // comment), which blocks, so it's dispatched to IO rather than
-                // run inline here on the main thread.
+                // itself is a Room query, which forbids the main thread, so
+                // it's dispatched to IO (see SessionHistoryStore.save).
                 history = listOf(record) + history
                 lifecycleScope.launch(Dispatchers.IO) {
                     SessionHistoryStore.save(this@MainActivity, record)
                 }
-            }
-            lifecycleScope.launch {
-                WatchToPhoneSync.sendSessionSummary(
-                    context = this@MainActivity,
-                    timestamp = sessionTimestamp,
-                    smashCount = smashCount,
-                    clearCount = clearCount,
-                    dropCount = dropCount,
-                    serveCount = serveCount,
-                    bestSpeedKph = bestSpeedKph,
-                    rallyCount = rallyCount,
-                    longestRally = longestRally,
-                    avgHeartRate = heartRate,
-                    calories = calories,
-                    avgRecoveryBpm = recoverySummary?.avgRecoveryBpm ?: 0.0,
-                    shots = sessionShotLog
-                )
+                lifecycleScope.launch {
+                    WatchToPhoneSync.sendSessionSummary(
+                        context = this@MainActivity,
+                        timestamp = record.timestamp,
+                        smashCount = record.smashCount,
+                        clearCount = record.clearCount,
+                        dropCount = record.dropCount,
+                        serveCount = record.serveCount,
+                        bestSpeedKph = record.bestSpeedKph,
+                        rallyCount = record.rallyCount,
+                        longestRally = record.longestRally,
+                        avgHeartRate = record.avgHeartRate,
+                        calories = record.calories,
+                        avgRecoveryBpm = record.avgRecoveryBpm,
+                        shots = record.shots
+                    )
+                }
             }
         } else {
             // Every new session starts from zero — otherwise counts left
@@ -399,8 +436,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             // resets its own counters/shot log/rally state as part of
             // startTracking(); resetSession() below just clears the
             // Activity's own mirrored display state for an instant UI reset.
+            //
+            // A capture the calibration wizard is still waiting on must end
+            // here too: while the service is in calibration mode every sensor
+            // event goes to its reference-swing detector instead of live shot
+            // detection, so a session started underneath it (the tile reaches
+            // this without going through the wizard's own gating) would run
+            // the whole match counting nothing.
+            if (isCalibrating) stopCalibrationCapture()
+            if (showCalibration) {
+                showCalibration = false
+                calibrationStep = CalibrationStep.INTRO
+            }
             resetSession()
-            exerciseService?.startTracking()
+            service.startTracking()
         }
         isTracking = !isTracking
     }

@@ -58,8 +58,14 @@ object WatchToPhoneSync {
         avgRecoveryBpm: Double = 0.0,
         shots: List<ShotLogEntry> = emptyList()
     ) {
-        // Nothing worth sending if no shots were recorded this session.
-        if (smashCount + clearCount + dropCount == 0) return
+        // Nothing worth sending if the session recorded no activity at all.
+        // A classified shot is only one kind of activity: a session whose
+        // swings the classifier — or an ML model answering UNKNOWN — never
+        // bucketed still has real rallies, heart rate and calories behind it.
+        // Those used to be dropped here entirely, while the watch kept them in
+        // its own history, so the two histories drifted apart permanently and
+        // with nothing logged about why.
+        if (smashCount + clearCount + dropCount + serveCount == 0 && rallyCount == 0 && shots.isEmpty()) return
 
         val trimmedShots = shots.trimmedToByteBudget(SHOT_LOG_BYTE_BUDGET)
         if (trimmedShots.size < shots.size) {
