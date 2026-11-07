@@ -2,6 +2,8 @@ package com.example.badmintontracker
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 
 data class SessionRecord(
@@ -50,6 +52,10 @@ object SessionHistoryStore {
 
     @Volatile
     private var legacyMigrationDone = false
+
+    // Makes "check the flag, migrate, set the flag" one atomic step — see
+    // migrateLegacyStoreIfNeeded().
+    private val migrationMutex = Mutex()
 
     suspend fun save(context: Context, session: SessionRecord) {
         migrateLegacyStoreIfNeeded(context)
@@ -114,6 +120,21 @@ object SessionHistoryStore {
      */
     private suspend fun migrateLegacyStoreIfNeeded(context: Context) {
         if (legacyMigrationDone) return
+        // [legacyMigrationDone] being @Volatile only makes the flag visible
+        // across threads; it doesn't make "check, migrate, set" one atomic
+        // step. Both save() and loadAll() are dispatched to Dispatchers.IO (see
+        // MainActivity), so the first Room access at app startup and a session
+        // ending moments later can reach here as two coroutines on two threads,
+        // both read the legacy blob before either clears it, and both insert the
+        // same session timestamps — the second pass then fails on the PRIMARY
+        // KEY constraint, taking the session the user just finished down with it.
+        migrationMutex.withLock {
+            if (legacyMigrationDone) return // the coroutine that held the lock already did it
+            runLegacyMigration(context)
+        }
+    }
+
+    private suspend fun runLegacyMigration(context: Context) {
         try {
             val prefs = context.getSharedPreferences("badminton_watch_sessions", Context.MODE_PRIVATE)
             val raw = prefs.getString("sessions_json", null)

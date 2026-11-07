@@ -3,7 +3,6 @@ package com.example.badmintontracker
 import android.content.Context
 import android.content.res.AssetManager
 import org.tensorflow.lite.Interpreter
-import java.io.FileInputStream
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 
@@ -78,15 +77,15 @@ class MLShotClassifier private constructor(
             }
         }
 
-        private fun loadModelFile(assets: AssetManager, filename: String): MappedByteBuffer {
-            val fd = assets.openFd(filename)
-            FileInputStream(fd.fileDescriptor).use { input ->
-                return input.channel.map(
-                    FileChannel.MapMode.READ_ONLY,
-                    fd.startOffset,
-                    fd.declaredLength
-                )
+        private fun loadModelFile(assets: AssetManager, filename: String): MappedByteBuffer =
+            // The descriptor has to be closed explicitly — openFd() hands back
+            // something the caller owns, and this runs on every service
+            // onCreate(), so leaking it holds a file handle open for the life
+            // of the process each time. The mmap stays valid after the close.
+            assets.openFd(filename).use { fd ->
+                fd.createInputStream().use { input ->
+                    input.channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
+                }
             }
-        }
     }
 }

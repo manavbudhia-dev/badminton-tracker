@@ -1,6 +1,7 @@
 package com.example.badmintontracker
 
 import android.content.Context
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.sqrt
@@ -141,11 +142,25 @@ object StrengthTrackingStore {
     private const val KEY_SETS = "conditioning_sets"
     private const val KEY_BODY_COMP = "body_composition"
     private const val MAX_ENTRIES = 200
+    private const val TAG = "StrengthTrackingStore"
 
-    fun loadSets(context: Context): List<ConditioningSet> {
-        val array = loadRawArray(context, KEY_SETS)
-        return (0 until array.length()).map { jsonToSet(array.getJSONObject(it)) }.sortedByDescending { it.timestamp }
-    }
+    fun loadSets(context: Context): List<ConditioningSet> =
+        loadRawArray(context, KEY_SETS).toConditioningSets()
+
+    /**
+     * One unparseable element must not be fatal: both lists are read from
+     * MainActivity.onCreate(), so a throw here crashes the app on every launch
+     * from then on with no way in to clear the bad data. Skip it and carry on —
+     * same as SessionStore.loadAll() does on the phone side. (getJSONObject
+     * throws rather than returning null whenever an element isn't an object,
+     * which is exactly what a half-written preferences blob produces.)
+     */
+    private fun JSONArray.toConditioningSets(): List<ConditioningSet> =
+        (0 until length()).mapNotNull { i ->
+            runCatching { jsonToSet(getJSONObject(i)) }
+                .onFailure { Log.w(TAG, "Skipping unreadable conditioning set at index $i", it) }
+                .getOrNull()
+        }.sortedByDescending { it.timestamp }
 
     fun saveSet(context: Context, set: ConditioningSet) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -155,10 +170,15 @@ object StrengthTrackingStore {
         prefs.edit().putString(KEY_SETS, existing.toString()).apply()
     }
 
-    fun loadBodyComposition(context: Context): List<BodyCompositionEntry> {
-        val array = loadRawArray(context, KEY_BODY_COMP)
-        return (0 until array.length()).map { jsonToBodyComp(array.getJSONObject(it)) }.sortedByDescending { it.timestamp }
-    }
+    fun loadBodyComposition(context: Context): List<BodyCompositionEntry> =
+        loadRawArray(context, KEY_BODY_COMP).toBodyCompEntries()
+
+    private fun JSONArray.toBodyCompEntries(): List<BodyCompositionEntry> =
+        (0 until length()).mapNotNull { i ->
+            runCatching { jsonToBodyComp(getJSONObject(i)) }
+                .onFailure { Log.w(TAG, "Skipping unreadable body-composition entry at index $i", it) }
+                .getOrNull()
+        }.sortedByDescending { it.timestamp }
 
     fun saveBodyComposition(context: Context, entry: BodyCompositionEntry) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
