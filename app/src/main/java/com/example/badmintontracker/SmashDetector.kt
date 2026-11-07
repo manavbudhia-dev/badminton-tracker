@@ -110,6 +110,33 @@ class SmashDetector(
         calibrationIntercept = intercept
     }
 
+    /**
+     * Clears every piece of in-flight detection state. Called when a session
+     * starts (see ExerciseSessionService.startTracking): sensors stop being
+     * sampled the moment a session ends, which can leave [awaitingWindowClose]
+     * true mid-swing. Without this, that stale window closes on the *next*
+     * session's first sample and reports a shot built from the previous
+     * session's peaks — an inflated speed, a phantom rally, and a shot-log
+     * entry that never happened. Also resets the movement/debounce memory so
+     * session 2's opening shot is judged against session 2's own stillness.
+     */
+    fun reset() {
+        lastTriggerTime = 0L
+        triggerStartTime = 0L
+        windowEndTime = 0L
+        windowPeakAccel = 0f
+        windowPeakGyro = 0f
+        windowPeakVerticalZ = 0f
+        windowPrecededByStillnessMillis = 0L
+        awaitingWindowClose = false
+        latestGyroMagnitude = 0f
+        lastMovementTime = 0L
+        smoothingBuffer.fill(0f)
+        smoothingIndex = 0
+        smoothingFilled = 0
+        smoothingSum = 0f
+    }
+
     /** Feed this from the linear-acceleration listener on every sample. */
     fun onAccelSample(timestampMillis: Long, x: Float, y: Float, z: Float): ShotEvent? {
         val magnitude = smooth(sqrt(x * x + y * y + z * z))

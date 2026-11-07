@@ -42,6 +42,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class HealthMetrics(
     val heartRateBpm: Double = 0.0,
@@ -120,6 +122,10 @@ class ExerciseSessionService : Service(), SensorEventListener {
     private var isTracking = false
     private var wakeLock: PowerManager.WakeLock? = null
 
+    // Serializes the two Health Services calls that must never overtake each
+    // other — see startExercise()/stopExercise().
+    private val exerciseMutex = Mutex()
+
     // --- Calibration-capture pipeline (moved here from MainActivity) -----
     // A second, independent SmashDetector — same reasoning as `detector`
     // above and the same one-instance-per-sensor-consumer rule live shot
@@ -195,7 +201,16 @@ class ExerciseSessionService : Service(), SensorEventListener {
                 // Health Services delivers HR updates roughly once a second
                 // during an active exercise session — plenty of resolution
                 // for HeartRateRecoveryTracker's 15-20 second rest windows.
-                if (hr > 0.0) heartRateRecoveryTracker.onHeartRateSample(System.currentTimeMillis(), hr)
+                // Handed to the service's own single-threaded scope rather
+                // than called directly: this callback's dispatch thread is
+                // the library's business, not ours, and HeartRateRecoveryTracker
+                // is not thread-safe — the rally boundaries it also takes are
+                // fed from onSensorChanged, which runs here on the main
+                // thread. Routing both through [scope] keeps every mutation of
+                // that tracker on one thread whatever the library chooses.
+                if (hr > 0.0) scope.launch {
+                    heartRateRecoveryTracker.onHeartRateSample(System.currentTimeMillis(), hr)
+                }
             }
 
             override fun onLapSummaryReceived(lapSummary: ExerciseLapSummary) {
@@ -218,16 +233,27 @@ class ExerciseSessionService : Service(), SensorEventListener {
      */
     fun startTracking() {
         if (isTracking) return
+        // A calibration capture left open would keep owning onSensorChanged
+        // (see its isCalibrating branch) and silently swallow every shot for
+        // the whole session. It can genuinely still be open here, because the
+        // "Start session" tile reaches this outside the wizard's own UI gating.
+        stopCalibrationCapture()
         isTracking = true
+        detector.reset()
         rallyTracker.reset()
         heartRateRecoveryTracker.reset()
         shotLog.clear()
         previousShotTimestamp = 0L
         _trackingState.value = ShotTrackingState()
 
-        accelSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
-        gyroSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        applySensorRegistration()
         acquireWakeLock()
+        // Promote this to a *started* service for the length of the session.
+        // Binding alone isn't enough: MainActivity unbinds in its onDestroy()
+        // (swipe the app away, system reclaims it) and a bind-only service
+        // goes down with that — ending the session mid-match, which is the
+        // exact failure this class exists to prevent (see class doc).
+        startService(Intent(this, ExerciseSessionService::class.java))
         startExercise()
     }
 
@@ -235,9 +261,27 @@ class ExerciseSessionService : Service(), SensorEventListener {
     fun stopTracking() {
         if (!isTracking) return
         isTracking = false
-        sensorManager.unregisterListener(this)
+        applySensorRegistration()
         releaseWakeLock()
         stopExercise()
+    }
+
+    /**
+     * Single place that decides whether this listener is attached to the
+     * sensors at all. Live shot detection and calibration capture share one
+     * SensorEventListener, so they must not each unregister it for their own
+     * reasons: the old per-path `unregisterListener(this)` calls could tear
+     * down the *other* path's sampling — e.g. cancelling a calibration capture
+     * right after a session started would leave the session running with no
+     * sensor data at all. Registration now follows the union of both flags.
+     */
+    private fun applySensorRegistration() {
+        if (isTracking || isCalibrating) {
+            accelSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+            gyroSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        } else {
+            sensorManager.unregisterListener(this)
+        }
     }
 
     /**
@@ -251,21 +295,26 @@ class ExerciseSessionService : Service(), SensorEventListener {
     fun startCalibrationCapture() {
         if (isTracking || isCalibrating) return
         isCalibrating = true
-        accelSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
-        gyroSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        calibrationDetector.reset()
+        applySensorRegistration()
     }
 
     fun stopCalibrationCapture() {
         if (!isCalibrating) return
         isCalibrating = false
-        sensorManager.unregisterListener(this)
+        applySensorRegistration()
     }
 
     /** Snapshot of this session's per-shot log, read once when the session ends. */
     fun snapshotShotLog(): List<ShotLogEntry> = shotLog.toList()
 
-    /** Snapshot of this session's heart-rate-recovery points, read once when the session ends. */
-    fun snapshotRecoveryPoints(): List<RallyRecoveryPoint> = heartRateRecoveryTracker.points
+    /**
+     * Snapshot of this session's heart-rate-recovery points, read once when
+     * the session ends. A copy, not the live list — see [shotLog]'s snapshot
+     * above for why handing the caller the tracker's own backing list would
+     * be asking for a ConcurrentModificationException.
+     */
+    fun snapshotRecoveryPoints(): List<RallyRecoveryPoint> = heartRateRecoveryTracker.points.toList()
 
     fun updateCalibration(slope: Float, intercept: Float) {
         detector.updateCalibration(slope, intercept)
@@ -297,6 +346,10 @@ class ExerciseSessionService : Service(), SensorEventListener {
             handleCalibrationSensorEvent(event)
             return
         }
+        // Sample delivery is not instantaneous — an event already queued when
+        // stopTracking() ran still arrives here. Counting it would credit the
+        // finished session with a shot after its summary was already saved.
+        if (!isTracking) return
         when (event.sensor.type) {
             Sensor.TYPE_GYROSCOPE ->
                 detector.onGyroSample(event.values[0], event.values[1], event.values[2])
@@ -390,59 +443,77 @@ class ExerciseSessionService : Service(), SensorEventListener {
 
     private fun startExercise() {
         scope.launch {
-            try {
-                // Don't steal an exercise session another app already owns.
-                val info = exerciseClient.getCurrentExerciseInfoAsync().await()
-                if (info.exerciseTrackedStatus == ExerciseTrackedStatus.OTHER_APP_IN_PROGRESS) {
-                    return@launch
+            // [exerciseMutex] keeps start/stop strictly ordered — see stopExercise().
+            exerciseMutex.withLock {
+                try {
+                    // Don't steal an exercise session another app already owns.
+                    val info = exerciseClient.getCurrentExerciseInfoAsync().await()
+                    if (info.exerciseTrackedStatus == ExerciseTrackedStatus.OTHER_APP_IN_PROGRESS) {
+                        return@withLock
+                    }
+                    val config = ExerciseConfig(
+                        exerciseType = ExerciseType.BADMINTON,
+                        dataTypes = setOf(DataType.HEART_RATE_BPM, DataType.CALORIES_TOTAL),
+                        isAutoPauseAndResumeEnabled = false,
+                        isGpsEnabled = false // indoor sport, no GPS needed
+                    )
+                    exerciseClient.startExerciseAsync(config).await()
+                    // Only pin the "session running" notification once we've
+                    // actually managed to start tracking.
+                    //
+                    // The type is passed here explicitly, matching
+                    // android:foregroundServiceType="health" in the manifest,
+                    // rather than relying on the manifest value alone. On
+                    // Android 14+ (Wear OS 4/5) a foreground service started
+                    // without a valid, permission-backed type throws a fatal
+                    // SecurityException — ServiceCompat.startForeground handles
+                    // that correctly across API levels (a no-op extra on older
+                    // OSes, required from API 29+, enforced from API 34).
+                    ServiceCompat.startForeground(
+                        this@ExerciseSessionService,
+                        NOTIFICATION_ID,
+                        buildNotification(),
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_HEALTH
+                    )
+                } catch (e: Exception) {
+                    // Health Services can throw for all sorts of recoverable
+                    // reasons (e.g. a stale session left over from a previous
+                    // crash, a sensor briefly unavailable) — none of that should
+                    // crash the app. Sensor-based smash tracking is independent
+                    // of this and keeps working either way.
+                    Log.w(TAG, "startExercise failed, HR/calories won't be tracked this session", e)
                 }
-                val config = ExerciseConfig(
-                    exerciseType = ExerciseType.BADMINTON,
-                    dataTypes = setOf(DataType.HEART_RATE_BPM, DataType.CALORIES_TOTAL),
-                    isAutoPauseAndResumeEnabled = false,
-                    isGpsEnabled = false // indoor sport, no GPS needed
-                )
-                exerciseClient.startExerciseAsync(config).await()
-                // Only pin the "session running" notification once we've
-                // actually managed to start tracking.
-                //
-                // The type is passed here explicitly, matching
-                // android:foregroundServiceType="health" in the manifest,
-                // rather than relying on the manifest value alone. On
-                // Android 14+ (Wear OS 4/5) a foreground service started
-                // without a valid, permission-backed type throws a fatal
-                // SecurityException — ServiceCompat.startForeground handles
-                // that correctly across API levels (a no-op extra on older
-                // OSes, required from API 29+, enforced from API 34).
-                ServiceCompat.startForeground(
-                    this@ExerciseSessionService,
-                    NOTIFICATION_ID,
-                    buildNotification(),
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_HEALTH
-                )
-            } catch (e: Exception) {
-                // Health Services can throw for all sorts of recoverable
-                // reasons (e.g. a stale session left over from a previous
-                // crash, a sensor briefly unavailable) — none of that should
-                // crash the app. Sensor-based smash tracking is independent
-                // of this and keeps working either way.
-                Log.w(TAG, "startExercise failed, HR/calories won't be tracked this session", e)
             }
         }
     }
 
     private fun stopExercise() {
         scope.launch {
-            try {
-                exerciseClient.endExerciseAsync().await()
-            } catch (e: Exception) {
-                // Most commonly: there was no active exercise to end (e.g.
-                // startExercise() above failed or was skipped). Nothing to
-                // recover from here, just don't crash on Stop.
-                Log.w(TAG, "endExercise failed (was a session actually running?)", e)
-            } finally {
-                stopForeground(STOP_FOREGROUND_REMOVE)
+            // Holds the same mutex as startExercise() for the whole of
+            // start/stop. Both are launched coroutines that suspend on a
+            // Play Services call, so pressing Stop seconds after Start used to
+            // let endExerciseAsync() run *first*: Health Services ended nothing,
+            // the still-pending startExercise() then began a session nobody ever
+            // ends, and the "session running" notification (stopForeground()
+            // below) was already gone — leaving the exercise owned by this app
+            // forever, which shows up later as OTHER_APP_IN_PROGRESS.
+            exerciseMutex.withLock {
+                try {
+                    exerciseClient.endExerciseAsync().await()
+                } catch (e: Exception) {
+                    // Most commonly: there was no active exercise to end (e.g.
+                    // startExercise() above failed or was skipped). Nothing to
+                    // recover from here, just don't crash on Stop.
+                    Log.w(TAG, "endExercise failed (was a session actually running?)", e)
+                } finally {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                }
             }
+            // Released only now, with the teardown above actually finished:
+            // stopSelf() while this coroutine still had work pending would let
+            // onDestroy() cancel the scope underneath it. Safe either way while
+            // MainActivity is still bound — an unbound service simply ends.
+            stopSelf()
         }
     }
 
